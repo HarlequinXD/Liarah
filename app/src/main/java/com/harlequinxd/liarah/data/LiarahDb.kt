@@ -13,6 +13,8 @@ data class Message(
     val summarized: Boolean = false,
     /** Private context that was shown to the model with this user turn (kept so prompts stay identical). */
     val hint: String? = null,
+    /** For user messages: has Liarah seen it yet? */
+    val read: Boolean = true,
 )
 
 data class Note(
@@ -26,7 +28,7 @@ data class Note(
 data class Moment(val id: Long, val title: String, val detail: String, val ts: Long)
 
 /** Plain SQLite storage for messages, Liarah's notes about the user, and relationship moments. */
-class LiarahDb(context: Context) : SQLiteOpenHelper(context, "liarah.db", null, 1) {
+class LiarahDb(context: Context) : SQLiteOpenHelper(context, "liarah.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -36,7 +38,8 @@ class LiarahDb(context: Context) : SQLiteOpenHelper(context, "liarah.db", null, 
                 content TEXT NOT NULL,
                 ts INTEGER NOT NULL,
                 summarized INTEGER NOT NULL DEFAULT 0,
-                hint TEXT)"""
+                hint TEXT,
+                read INTEGER NOT NULL DEFAULT 1)"""
         )
         db.execSQL(
             """CREATE TABLE notes(
@@ -56,16 +59,28 @@ class LiarahDb(context: Context) : SQLiteOpenHelper(context, "liarah.db", null, 
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE messages ADD COLUMN read INTEGER NOT NULL DEFAULT 1")
+    }
 
     // ---------- messages ----------
 
-    fun addMessage(role: String, content: String, hint: String? = null, ts: Long = System.currentTimeMillis()): Message {
+    fun addMessage(role: String, content: String, hint: String? = null, ts: Long = System.currentTimeMillis(), read: Boolean = true): Message {
         val id = writableDatabase.insert("messages", null, ContentValues().apply {
-            put("role", role); put("content", content); put("ts", ts); put("hint", hint)
+            put("role", role); put("content", content); put("ts", ts); put("hint", hint); put("read", if (read) 1 else 0)
         })
-        return Message(id, role, content, ts, false, hint)
+        return Message(id, role, content, ts, false, hint, read)
     }
+
+    fun setHint(id: Long, hint: String?) {
+        writableDatabase.update("messages", ContentValues().apply { put("hint", hint) }, "id=?", arrayOf(id.toString()))
+    }
+
+    fun markAllRead() {
+        writableDatabase.execSQL("UPDATE messages SET read=1 WHERE read=0")
+    }
+
+    fun unread(): List<Message> = messages().filter { it.role == "user" && !it.read }
 
     fun updateMessage(id: Long, content: String) {
         writableDatabase.update("messages", ContentValues().apply { put("content", content) }, "id=?", arrayOf(id.toString()))
@@ -76,12 +91,12 @@ class LiarahDb(context: Context) : SQLiteOpenHelper(context, "liarah.db", null, 
     }
 
     fun messages(): List<Message> = readableDatabase.rawQuery(
-        "SELECT id, role, content, ts, summarized, hint FROM messages ORDER BY id", null
+        "SELECT id, role, content, ts, summarized, hint, read FROM messages ORDER BY id", null
     ).use { c ->
         buildList {
             while (c.moveToNext()) add(
                 Message(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3), c.getInt(4) != 0,
-                    if (c.isNull(5)) null else c.getString(5))
+                    if (c.isNull(5)) null else c.getString(5), c.getInt(6) != 0)
             )
         }
     }

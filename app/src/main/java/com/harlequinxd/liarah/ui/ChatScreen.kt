@@ -119,15 +119,24 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val lastUserId = state.messages.lastOrNull { it.role == "user" }?.id
                 items(state.messages, key = { "${it.id}-${it.role}-${it.text.hashCode()}" }) { m ->
                     val isLastLiarah = m.role == "liarah" && m == state.messages.lastOrNull()
-                    MessageRow(m, canRegenerate = isLastLiarah && !busy, onRegenerate, onDelete)
+                    MessageRow(m, canRegenerate = isLastLiarah && !busy, onRegenerate, onDelete, state.roleplay)
+                    if (!state.roleplay && m.role == "user" && m.id == lastUserId) {
+                        Box(Modifier.fillMaxWidth().padding(top = 2.dp, end = 4.dp), contentAlignment = Alignment.CenterEnd) {
+                            Text(
+                                if (m.read) "Read" else if (state.free) "Delivered" else "Delivered · ${state.status.lowercase()}",
+                                fontSize = 11.sp, color = Lia.PlumSoft,
+                            )
+                        }
+                    }
                 }
                 if (busy) {
                     item(key = "streaming") {
                         val s = state.streaming
-                        if (s.isNullOrBlank()) TypingHearts(reading = state.phase == Phase.READING)
-                        else LiarahBubble(s)
+                        if (s.isNullOrBlank()) TypingHearts(reading = state.phase == Phase.READING && state.roleplay)
+                        else LiarahBubbles(s, state.roleplay)
                     }
                 }
             }
@@ -153,19 +162,19 @@ fun ChatScreen(
                     cursorColor = Lia.Rose,
                 ),
             )
-            val canSend = input.isNotBlank() && !busy && state.engine == EngineState.READY
+            val canSend = input.isNotBlank()
             Box(
                 Modifier
                     .size(52.dp)
                     .clip(RoundedCornerShape(26.dp))
                     .background(if (busy || canSend) Lia.button else androidx.compose.ui.graphics.Brush.linearGradient(listOf(Lia.PinkTrack, Lia.PinkTrack)))
                     .clickable(role = Role.Button) {
-                        if (busy) onStop() else if (canSend) { onSend(input); input = "" }
+                        if (canSend) { onSend(input); input = "" } else if (busy) onStop()
                     }
-                    .semantics { contentDescription = if (busy) "Stop" else "Send" },
+                    .semantics { contentDescription = if (!canSend && busy) "Stop" else "Send" },
                 contentAlignment = Alignment.Center,
             ) {
-                if (busy) Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(Color.White))
+                if (!canSend && busy) Box(Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)).background(Color.White))
                 else HeartIcon(Color.White, size = 24.dp)
             }
         }
@@ -193,13 +202,23 @@ private fun ChatHeader(state: UiState, talking: Boolean, onScene: () -> Unit) {
         LiarahAvatar(state.mood, 54.dp, talking = talking)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text("Liarah", fontFamily = Lia.Script, fontWeight = FontWeight.Bold, fontSize = 28.sp, color = Lia.Rose, lineHeight = 28.sp)
-            Text(
-                "${state.stage.title} · feeling ${state.mood.label.lowercase()}",
-                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Lia.PlumSoft,
-            )
+            if (state.roleplay) {
+                Text(
+                    "${state.stage.title} · feeling ${state.mood.label.lowercase()}",
+                    fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Lia.PlumSoft,
+                )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(if (state.free) Color(0xFF6CC18A) else Color(0xFFB9A3C9)))
+                    Text(
+                        " ${if (talking) "typing…" else state.status}${if (state.statusDetail.isNotBlank()) " · ${state.statusDetail}" else ""}",
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Lia.PlumSoft, maxLines = 1,
+                    )
+                }
+            }
             ProgressBar(anim, Modifier.width(130.dp), height = 6.dp)
         }
-        Text(
+        if (state.roleplay) Text(
             if (state.scene.isBlank()) "Scene" else "Scene ✓",
             Modifier
                 .clip(RoundedCornerShape(18.dp))
@@ -239,7 +258,7 @@ private fun EngineBanner(state: UiState, onOpenSettings: () -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageRow(m: ChatItem, canRegenerate: Boolean, onRegenerate: () -> Unit, onDelete: (Long) -> Unit) {
+private fun MessageRow(m: ChatItem, canRegenerate: Boolean, onRegenerate: () -> Unit, onDelete: (Long) -> Unit, roleplay: Boolean) {
     var menu by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     when (m.role) {
@@ -252,7 +271,7 @@ private fun MessageRow(m: ChatItem, canRegenerate: Boolean, onRegenerate: () -> 
         }
         else -> Box(Modifier.fillMaxWidth(), contentAlignment = if (m.role == "user") Alignment.CenterEnd else Alignment.CenterStart) {
             Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
-                if (m.role == "user") UserBubble(m.text) else LiarahBubble(m.text)
+                if (m.role == "user") UserBubble(m.text) else LiarahBubbles(m.text, roleplay)
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Copy") }, onClick = { clipboard.setText(AnnotatedString(m.text)); menu = false })
                     if (canRegenerate) DropdownMenuItem(text = { Text("Ask her to say it differently") }, onClick = { onRegenerate(); menu = false })
@@ -260,6 +279,16 @@ private fun MessageRow(m: ChatItem, canRegenerate: Boolean, onRegenerate: () -> 
                 }
             }
         }
+    }
+}
+
+/** Texting: each line she writes is its own little bubble, like separate texts. */
+@Composable
+fun LiarahBubbles(text: String, roleplay: Boolean) {
+    if (roleplay) { LiarahBubble(text); return }
+    val parts = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        parts.ifEmpty { listOf(text) }.forEach { LiarahBubble(it) }
     }
 }
 

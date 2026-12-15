@@ -88,7 +88,16 @@ class Prefs(context: Context) {
         get() = sp.getString("worldSnap", "") ?: ""
         set(v) = sp.edit().putString("worldSnap", v).apply()
 
+    var notifiedUnreadId: Long
+        get() = sp.getLong("notifUnread", -1)
+        set(v) = sp.edit().putLong("notifUnread", v).apply()
+
     // ---- roleplay ----
+    /** Off (default) = you're texting her. On = she's right there with you (*actions*, scenes). */
+    var roleplayMode: Boolean
+        get() = sp.getBoolean("roleplay", false)
+        set(v) = sp.edit().putBoolean("roleplay", v).apply()
+
     var scene: String
         get() = sp.getString("scene", "") ?: ""
         set(v) = sp.edit().putString("scene", v).apply()

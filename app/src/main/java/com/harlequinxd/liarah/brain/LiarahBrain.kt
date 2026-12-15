@@ -86,6 +86,7 @@ class LiarahBrain(
         scene = prefs.scene,
         extraPersona = prefs.extraPersona,
         worldSnapshot = prefs.worldSnapshot,
+        roleplay = prefs.roleplayMode,
     )
 
     private fun turnsFor(messages: List<Message>, family: ModelFamily): List<ChatTurn> =
@@ -136,6 +137,10 @@ class LiarahBrain(
         for (m in stopMarkers) if (s.contains(m)) s = s.substringBefore(m)
         s = s.replace(Regex("<\\|[^|>]{1,30}\\|>"), "")
         s = s.trim().removePrefix("Liarah:").removePrefix("**Liarah:**").trim()
+        if (!prefs.roleplayMode) {
+            s = s.replace(Regex("\\*[^*\\n]{1,200}\\*"), "").replace(Regex("[ \\t]{2,}"), " ")
+            s = s.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+        }
         s = s.replace(Regex("\n{3,}"), "\n\n")
         return s.trim()
     }
@@ -145,11 +150,17 @@ class LiarahBrain(
     /**
      * Handles one user message end to end. [onStream] receives her cleaned reply as it grows.
      */
-    suspend fun reply(userText: String, onStream: (String) -> Unit): ReplyResult {
+    /** The heart reaction to the newest unread message (used when she finally replies). */
+    private var pendingReaction: HeartReaction? = null
+
+    /**
+     * Step 1 — a text arrives. Her heart reacts and she takes notes instantly, but she
+     * may not *read* it yet (asleep, at work…). Returns the reaction + stage change.
+     */
+    fun receive(userText: String): ReplyResult {
         val oldStage = stage()
         prefs.userMessageCount = prefs.userMessageCount + 1
 
-        // 1) heart reaction (deterministic)
         val reaction = Affection.react(
             userText, prefs.affection, oldStage, prefs.romanceEnabled, prefs.confessed,
             prefs.dailyGain, prefs.discoveredLikes, prefs.discoveredDislikes,
@@ -179,40 +190,63 @@ class LiarahBrain(
             refreshSnapshot() // stage lives in the system prompt
         }
 
-        // 2) instant notes
         NoteTaker.extract(userText).forEach { n ->
             db.upsertNote(n.category, n.text, n.key)
             if (n.key == "name" && prefs.userName.isBlank()) prefs.userName = n.text.removePrefix("Name is ")
         }
 
-        // 3) store the user turn with its private hint (so future prompts are byte-identical)
-        val welcomeBack = (System.currentTimeMillis() - prefs.lastSeen).let { gap ->
-            if (prefs.lastSeen > 0 && gap > 8 * 3_600_000L) "they just came back after ${gap / 3_600_000L} hours away; you missed them" else null
-        }
-        val hint = hintFor(reaction, newStage, welcomeBack)
-        val userMsg = db.addMessage("user", userText.trim(), hint)
-        prefs.lastSeen = System.currentTimeMillis()
+        pendingReaction = reaction
+        val userMsg = db.addMessage("user", userText.trim(), hint = null, read = false)
+        return ReplyResult(userMsg, null, reaction, oldStage, newStage)
+    }
 
-        if (!engine.isLoaded) {
-            return ReplyResult(userMsg, null, reaction, oldStage, newStage, "Liarah's mind isn't loaded yet.")
-        }
+    fun hasUnread(): Boolean = db.unread().isNotEmpty()
 
-        // 4) generate
+    /**
+     * Step 2 — she's free and reads her unread texts, then replies.
+     * Returns her reply, or an error message.
+     */
+    suspend fun respond(onStream: (String) -> Unit): Pair<Message?, String?> {
+        val unread = db.unread()
+        if (unread.isEmpty()) return null to null
+        if (!engine.isLoaded) return null to "Liarah's mind isn't loaded yet."
+
+        // only the newest unread text carries the private note (so older turns stay byte-identical)
+        val now = System.currentTimeMillis()
+        val oldest = unread.first()
+        val waited = now - oldest.ts
+        val delayNote = if (waited > 5 * 60_000L) {
+            val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(oldest.ts))
+            "they texted you at $t while you were busy and you've only just seen ${if (unread.size > 1) "their messages" else "it"} now — reply naturally to everything they said"
+        } else null
+        val welcomeBack = (now - prefs.lastSeen).let { gap ->
+            if (prefs.lastSeen > 0 && gap > 8 * 3_600_000L) "you haven't talked in ${gap / 3_600_000L} hours; you missed them" else null
+        }
+        val reaction = pendingReaction ?: HeartReaction(0, Mood.of(prefs.mood), emptyList(), emptyList(), Confession.NONE, "")
+        val hint = hintFor(reaction, stage(), listOfNotNull(delayNote, welcomeBack).joinToString("; ").ifBlank { null })
+        unread.dropLast(1).forEach { if (it.hint != null) db.setHint(it.id, null) }
+        db.setHint(unread.last().id, hint)
+        db.markAllRead()
+        pendingReaction = null
+        prefs.lastSeen = now
+
         engine.preemptBackground()
-        val params = SamplingParams.forModel(engine.family, prefs.temperature, prefs.maxReplyTokens)
+        val params = replyParams()
         val raw = StringBuilder()
-        var code = generateOnce(newStage, params, raw, onStream)
+        var code = generateOnce(stage(), params, raw, onStream)
         if (code == -3) { // prompt too long: shrink window hard and retry
             windowStartId = db.messages().filter { it.role != "event" }.takeLast(6).firstOrNull()?.id ?: windowStartId
             raw.clear()
-            code = generateOnce(newStage, params, raw, onStream)
+            code = generateOnce(stage(), params, raw, onStream)
         }
-        if (code < 0) {
-            return ReplyResult(userMsg, null, reaction, oldStage, newStage, "She lost her train of thought (error $code). Try again?")
-        }
-        val text = cleanReply(raw.toString()).ifBlank { "*smiles softly at you* …" }
-        val replyMsg = db.addMessage("liarah", text)
-        return ReplyResult(userMsg, replyMsg, reaction, oldStage, newStage)
+        if (code < 0) return null to "She lost her train of thought (error $code). Try again?"
+        val text = cleanReply(raw.toString()).ifBlank { if (prefs.roleplayMode) "*smiles softly at you* …" else "hehe 💗" }
+        return db.addMessage("liarah", text) to null
+    }
+
+    private fun replyParams(): SamplingParams {
+        val max = if (prefs.roleplayMode) prefs.maxReplyTokens else minOf(prefs.maxReplyTokens, 200)
+        return SamplingParams.forModel(engine.family, prefs.temperature, max)
     }
 
     /** Re-generates Liarah's last reply. */
@@ -221,11 +255,11 @@ class LiarahBrain(
         val last = msgs.lastOrNull() ?: return null
         if (last.role != "liarah") return null
         db.deleteMessage(last.id)
-        val params = SamplingParams.forModel(engine.family, prefs.temperature, prefs.maxReplyTokens)
+        val params = replyParams()
         val raw = StringBuilder()
         val code = generateOnce(stage(), params, raw, onStream)
         if (code < 0) return null
-        val text = cleanReply(raw.toString()).ifBlank { "*tilts her head* Hmm…" }
+        val text = cleanReply(raw.toString()).ifBlank { "hmm…" }
         return db.addMessage("liarah", text)
     }
 

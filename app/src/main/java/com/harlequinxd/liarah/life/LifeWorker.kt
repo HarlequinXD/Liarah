@@ -17,7 +17,20 @@ class LifeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     override suspend fun doWork(): Result {
         LifeRepository.init(applicationContext)
         runCatching { LifeRepository.tick(applicationContext, live = false) }
+        runCatching { notifyIfSheSawYourTexts() }
         return Result.success()
+    }
+
+    /** She was busy when you texted; now she's free — let you know she's seen it. */
+    private fun notifyIfSheSawYourTexts() {
+        val prefs = com.harlequinxd.liarah.data.Prefs(applicationContext)
+        if (prefs.roleplayMode || AppVisibility.visible) return
+        val unread = com.harlequinxd.liarah.data.LiarahDb(applicationContext).unread()
+        if (unread.isEmpty() || prefs.notifiedUnreadId == unread.last().id) return
+        val free = LifeRepository.read { sim, _ -> sim.availability(System.currentTimeMillis()).free }
+        if (!free) return
+        prefs.notifiedUnreadId = unread.last().id
+        LifeRepository.notify(applicationContext, "Liarah saw your message 💗 Open the app to read her reply.")
     }
 
     companion object {

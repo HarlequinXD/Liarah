@@ -52,6 +52,7 @@ fun SettingsScreen(
     onReset: () -> Unit,
     onLifeMessages: (Boolean) -> Unit,
     onLifeLlm: (Boolean) -> Unit,
+    onRoleplay: (Boolean) -> Unit,
 ) {
     var confirmReset by remember { mutableStateOf(false) }
     var askAdult by remember { mutableStateOf(false) }
@@ -121,6 +122,7 @@ fun SettingsScreen(
         SoftCard {
             Text("Her life", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Lia.PlumSoft)
             ToggleRow("Let her message me", "When she's bored, lonely or excited she may text you (and notify you when the app is closed).", state.lifeMessages, onLifeMessages, switchColors)
+            ToggleRow("Roleplay mode", "Off: you're texting her and she replies when she's free. On: she's right there with you, with *actions* and scenes.", state.roleplay, onRoleplay, switchColors)
             ToggleRow("Her mind makes her choices", "While the app is open, her language model decides what she does next. Off = her instincts decide (saves battery).", state.lifeLlm, onLifeLlm, switchColors)
         }
 

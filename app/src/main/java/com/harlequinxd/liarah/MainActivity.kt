@@ -132,6 +132,7 @@ fun LiarahApp(vm: LiarahViewModel) {
                     onReset = vm::resetEverything,
                     onLifeMessages = vm::setLifeMessages,
                     onLifeLlm = vm::setLifeLlm,
+                    onRoleplay = vm::setRoleplay,
                 )
             }
         }

@@ -44,6 +44,9 @@ data class Act(
     }
 }
 
+/** Whether she can look at her phone right now. */
+data class Availability(val free: Boolean, val status: String, val freeAt: Long = 0)
+
 /** A candidate for an AI choice, with its utility score. */
 data class Choice(val act: Act, val score: Double)
 
@@ -653,6 +656,20 @@ class LifeSim(val s: LifeState, private val zone: ZoneId = ZoneId.systemDefault(
         return listOfNotNull(opener, "$where.", bit, ask).joinToString(" ")
     }
 
+    /** Can she text right now? Asleep, working or in the bath means she'll reply later. */
+    fun availability(now: Long): Availability {
+        val a = s.current ?: return Availability(true, "Online")
+        val left = a.end - now
+        return when (a.kind) {
+            "sleep" -> Availability(false, "Asleep 💤", a.end)
+            "work" -> Availability(false, "At work 💐", a.end)
+            "shower", "bath", "spa" -> Availability(false, if (a.kind == "spa") "At the bathhouse ♨️" else "In the bath 🛁", a.end)
+            "movie", "theater" -> if (left < 150 * MIN) Availability(false, if (a.kind == "movie") "At the cinema 🎬" else "At the theatre 🎭", a.end) else Availability(true, "Online")
+            "nap" -> Availability(false, "Napping 😴", a.end)
+            else -> Availability(true, "Online")
+        }
+    }
+
     /** Short natural description of what she's doing, for the chat model and the UI. */
     fun describeNow(now: Long): String {
         val a = s.current
@@ -683,9 +700,8 @@ class LifeSim(val s: LifeState, private val zone: ZoneId = ZoneId.systemDefault(
         val asleep = s.current?.kind == "sleep"
         return buildString {
             append("It's $time, ${weather(now)}. ")
-            if (asleep) append("You were asleep in bed and their message just woke you — you're drowsy and cute about it. ")
+            if (asleep) append("You're in bed. ")
             else append("Right now you are ${describeNow(now)}. ")
-            if (s.current?.kind == "work") append("You're replying on a quick break at work. ")
             append("You feel ${feelings()}; you have ${s.money} ${Lore.CURRENCY}. ")
             if (recent.isNotBlank()) append("Earlier: $recent.")
         }

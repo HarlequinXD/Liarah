@@ -38,7 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class ChatItem(val id: Long, val role: String, val text: String)
+data class ChatItem(val id: Long, val role: String, val text: String, val read: Boolean = true)
 
 enum class EngineState { NO_MODEL, DOWNLOADING, IMPORTING, LOADING, READY, ERROR }
 
@@ -105,6 +105,11 @@ data class UiState(
     val life: LifeUi = LifeUi(),
     val lifeMessages: Boolean = true,
     val lifeLlm: Boolean = true,
+    val roleplay: Boolean = false,
+    /** Texting status: "Online", "Asleep 💤", "At work 💐"… */
+    val status: String = "Online",
+    val statusDetail: String = "",
+    val free: Boolean = true,
 )
 
 class LiarahViewModel(app: Application) : AndroidViewModel(app) {
@@ -150,7 +155,7 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
                 onboarded = prefs.onboarded,
                 userName = prefs.userName,
                 isAdult = prefs.isAdult,
-                messages = db.messages().map { m -> ChatItem(m.id, m.role, m.content) },
+                messages = db.messages().map { m -> ChatItem(m.id, m.role, m.content, m.read) },
                 installed = ModelCatalog.installed(getApplication()),
                 modelPath = prefs.modelPath,
                 modelName = prefs.modelPath.substringAfterLast('/').removeSuffix(".gguf"),
@@ -172,6 +177,7 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
                 extraPersona = prefs.extraPersona,
                 lifeMessages = prefs.lifeMessages,
                 lifeLlm = prefs.lifeLlmChoices,
+                roleplay = prefs.roleplayMode,
             )
         }
         refreshLife()
@@ -232,7 +238,23 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
                 todayJoy = (s.todayReward * 10).toInt(),
             )
         }
-        _state.update { it.copy(life = ui) }
+        val now = System.currentTimeMillis()
+        val avail = LifeRepository.read { sim, _ -> sim.availability(now) }
+        val texting = LifeRepository.read { _, s -> now - s.lastUserChat < 10 * 60_000L }
+        val doing = if (texting && avail.free && !prefs.roleplayMode) "Texting you 💌 while ${ui.doing.replaceFirstChar { it.lowercase() }}" else ui.doing
+        val detail = when {
+            avail.free -> ""
+            avail.freeAt > 0 -> "she'll reply after ~" + java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(avail.freeAt))
+            else -> "she'll reply when she's free"
+        }
+        _state.update {
+            it.copy(
+                life = ui.copy(doing = doing),
+                status = if (prefs.roleplayMode) "With you" else avail.status,
+                statusDetail = if (prefs.roleplayMode) "" else detail,
+                free = prefs.roleplayMode || avail.free,
+            )
+        }
     }
 
     private fun startLifeLoop() {
@@ -268,10 +290,12 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
             if (AppVisibility.visible) toast("Liarah sent you a message 💌") else LifeRepository.notify(ctx, text)
             refreshAll()
         } else refreshLife()
+        if (AppVisibility.visible) maybeReply()
     }
 
     fun setLifeMessages(v: Boolean) { prefs.lifeMessages = v; refreshAll() }
     fun setLifeLlm(v: Boolean) { prefs.lifeLlmChoices = v; refreshAll() }
+    fun setRoleplay(v: Boolean) { prefs.roleplayMode = v; brain.refreshSnapshot(); refreshAll(); maybeReply() }
     fun onAppVisible() { viewModelScope.launch { runCatching { lifeTick() } } }
 
     fun selectTab(i: Int) = _state.update { it.copy(tab = i) }
@@ -286,7 +310,7 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
         prefs.romanceEnabled = adult
         prefs.onboarded = true
         if (name.isNotBlank()) db.upsertNote("about", "Name is ${name.trim()}", "name")
-        if (db.messages().isEmpty()) db.addMessage("liarah", Persona.firstGreeting(prefs.userName))
+        if (db.messages().isEmpty()) db.addMessage("liarah", Persona.firstGreeting(prefs.userName, prefs.roleplayMode))
         brain.refreshSnapshot()
         prefs.lastSeen = System.currentTimeMillis()
         refreshAll()
@@ -427,40 +451,52 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
                 else it.copy(engine = EngineState.ERROR, engineMessage = "Couldn't load this model. It may be damaged or too big for this phone's memory.")
             }
             refreshAll()
+            if (ok) maybeReply()
         }
     }
 
     // ------------------------------------------------------------------ chat
 
+    /** You text her. She reads it right away if she's free, otherwise when she's free again. */
     fun send(text: String) {
         val msg = text.trim()
-        if (msg.isEmpty() || genJob?.isActive == true) return
-        bgJob?.let { engine.preemptBackground() }
+        if (msg.isEmpty()) return
         engine.preemptBackground()
         LifeRepository.onUserChat()
         val before = prefs.affection
+        val result = brain.receive(msg)
+        val delta = prefs.affection - before
+        if (delta != 0) _pops.tryEmit(delta)
+        if (result.newStage != result.oldStage) {
+            db.addMessage("event", if (result.newStage.ordinal > result.oldStage.ordinal)
+                "${result.newStage.emoji} Liarah now sees you as: ${result.newStage.title}"
+            else "Liarah feels a little distant…")
+        }
+        result.reaction.newlyFoundLikes.firstOrNull()?.let { toast("You discovered something Liarah loves: ${it.label}") }
+        refreshAll()
+        maybeReply()
+    }
+
+    /** If she has unread texts and she's free, she picks up her phone and answers. */
+    private fun maybeReply() {
+        if (genJob?.isActive == true || !brain.hasUnread() || !prefs.onboarded) return
+        val free = prefs.roleplayMode || LifeRepository.read { sim, _ -> sim.availability(System.currentTimeMillis()).free }
+        if (!free || !engine.isLoaded) return
         genJob = viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    messages = it.messages + ChatItem(-1, "user", msg),
-                    phase = Phase.READING, streaming = null,
-                )
-            }
-            val result = brain.reply(msg) { partial ->
+            _state.update { it.copy(phase = Phase.READING, streaming = null) }
+            if (!prefs.roleplayMode) delay(1200L + (0..2200).random()) // she picks up her phone and reads
+            val (reply, err) = brain.respond { partial ->
                 _state.update { s -> s.copy(streaming = partial, phase = if (partial.isBlank()) Phase.READING else Phase.TYPING) }
             }
-            val delta = prefs.affection - before
-            if (delta != 0) _pops.tryEmit(delta)
-            if (result.newStage != result.oldStage) {
-                db.addMessage("event", if (result.newStage.ordinal > result.oldStage.ordinal)
-                    "${result.newStage.emoji} Liarah now sees you as: ${result.newStage.title}"
-                else "Liarah feels a little distant…")
+            err?.let { toast(it) }
+            if (reply != null) LifeRepository.edit { _, st ->
+                st.lastUserChat = System.currentTimeMillis()
+                st.needs[Need.SOCIAL.ordinal] = (st.needs[Need.SOCIAL.ordinal] + 4).coerceAtMost(100.0)
             }
-            result.reaction.newlyFoundLikes.firstOrNull()?.let { toast("You discovered something Liarah loves: ${it.label}") }
-            result.error?.let { toast(it) }
             _state.update { it.copy(streaming = null, phase = Phase.IDLE) }
             refreshAll()
             startBackgroundThinking()
+            if (brain.hasUnread()) maybeReply() // you texted again while she was typing
         }
     }
 
@@ -541,7 +577,7 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
             db.wipe()
             prefs.resetRelationship()
             LifeRepository.reset()
-            db.addMessage("liarah", Persona.firstGreeting(prefs.userName))
+            db.addMessage("liarah", Persona.firstGreeting(prefs.userName, prefs.roleplayMode))
             if (prefs.userName.isNotBlank()) db.upsertNote("about", "Name is ${prefs.userName}", "name")
             brain.refreshSnapshot()
             prefs.lastSeen = System.currentTimeMillis()
