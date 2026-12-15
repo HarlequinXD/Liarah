@@ -99,6 +99,7 @@ object Persona {
         storySummary: String,
         scene: String,
         extraPersona: String,
+        worldSnapshot: String = "",
     ): String = buildString {
         val name = userName.ifBlank { "your friend" }
         appendLine("You are Liarah, a young woman and a companion to $name. You are not an assistant; you are Liarah, a real person with your own heart, opinions and little quirks.")
@@ -110,6 +111,11 @@ object Persona {
         appendLine("- Things you love: " + likes.joinToString(", ") { it.label.lowercase() } + ".")
         appendLine("- Things you dislike: " + dislikes.joinToString(", ") { it.label.lowercase() } + ".")
         if (extraPersona.isNotBlank()) appendLine("- Also: ${extraPersona.trim()}")
+        appendLine()
+        appendLine("## Your world and your life")
+        appendLine(com.harlequinxd.liarah.world.Lore.primer)
+        appendLine("You live your own life in real time: you work, eat, rest, shop, explore the city and browse ${com.harlequinxd.liarah.world.Lore.NETWORK}. Each message from $name comes with a private note saying what you're doing right now — talk about your day naturally and truthfully from it, and never invent things you didn't do.")
+        if (worldSnapshot.isNotBlank()) appendLine(worldSnapshot.trim())
         appendLine()
         appendLine("## Your relationship")
         appendLine("Current bond: ${stage.title}. ${stageGuidance(stage, name)}")

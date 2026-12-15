@@ -17,6 +17,15 @@ import com.harlequinxd.liarah.engine.DownloadStatus
 import com.harlequinxd.liarah.engine.LlamaEngine
 import com.harlequinxd.liarah.engine.ModelCatalog
 import com.harlequinxd.liarah.engine.ModelDownloader
+import com.harlequinxd.liarah.life.AppVisibility
+import com.harlequinxd.liarah.life.LifeRepository
+import com.harlequinxd.liarah.life.LifeWorker
+import com.harlequinxd.liarah.world.LifeEvent
+import com.harlequinxd.liarah.world.Lore
+import com.harlequinxd.liarah.world.Need
+import com.harlequinxd.liarah.world.WorldGen
+import java.time.Instant
+import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +43,31 @@ data class ChatItem(val id: Long, val role: String, val text: String)
 enum class EngineState { NO_MODEL, DOWNLOADING, IMPORTING, LOADING, READY, ERROR }
 
 enum class Phase { IDLE, READING, TYPING }
+
+data class LifeUi(
+    val clock: String = "",
+    val weather: String = "",
+    val doing: String = "",
+    val progress: Float = 0f,
+    val thought: String = "",
+    val needs: List<Pair<String, Float>> = emptyList(),
+    val feelings: String = "",
+    val money: Int = 0,
+    val payday: String = "",
+    val today: List<LifeEvent> = emptyList(),
+    val visited: Int = 0,
+    val totalPlaces: Int = 0,
+    val districts: List<Triple<String, Int, Int>> = emptyList(),
+    val recentPlaces: List<String> = emptyList(),
+    val creatures: List<Lore.Creature> = emptyList(),
+    val reading: List<String> = emptyList(),
+    val watched: List<String> = emptyList(),
+    val facts: List<String> = emptyList(),
+    val possessions: List<String> = emptyList(),
+    val pantry: String = "",
+    val favourites: List<String> = emptyList(),
+    val todayJoy: Int = 0,
+)
 
 data class UiState(
     val onboarded: Boolean = false,
@@ -68,6 +102,9 @@ data class UiState(
     val scene: String = "",
     val extraPersona: String = "",
     val toast: String? = null,
+    val life: LifeUi = LifeUi(),
+    val lifeMessages: Boolean = true,
+    val lifeLlm: Boolean = true,
 )
 
 class LiarahViewModel(app: Application) : AndroidViewModel(app) {
@@ -75,7 +112,11 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
     private val db = LiarahDb(app)
     private val prefs = Prefs(app)
     private val engine = LlamaEngine(app)
-    private val brain = LiarahBrain(db, prefs, engine)
+    private val brain = LiarahBrain(
+        db, prefs, engine,
+        lifeContext = { runCatching { LifeRepository.chatContext() }.getOrNull() },
+        worldKnowledge = { worldKnowledge() },
+    )
     private val downloader = ModelDownloader(app)
 
     private val _state = MutableStateFlow(UiState())
@@ -88,9 +129,13 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
     private var genJob: Job? = null
     private var bgJob: Job? = null
     private var dlJob: Job? = null
+    private var lifeJob: Job? = null
 
     init {
+        LifeRepository.init(app)
+        LifeWorker.schedule(app)
         refreshAll()
+        startLifeLoop()
         if (prefs.downloadId >= 0) pollDownload()
         else if (prefs.modelPath.isNotBlank() && File(prefs.modelPath).exists()) loadModel(prefs.modelPath)
         maybeWelcomeBack()
@@ -125,9 +170,109 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
                 romanceEnabled = prefs.romanceEnabled,
                 scene = prefs.scene,
                 extraPersona = prefs.extraPersona,
+                lifeMessages = prefs.lifeMessages,
+                lifeLlm = prefs.lifeLlmChoices,
             )
         }
+        refreshLife()
     }
+
+    // ------------------------------------------------------------------ her life
+
+    private fun worldKnowledge(): String = LifeRepository.read { sim, s ->
+        buildString {
+            val facts = s.facts.takeLast(6)
+            if (facts.isNotEmpty()) {
+                appendLine("Things you've learned about your world lately:")
+                facts.forEach { appendLine("- ${it.text}") }
+            }
+            val fav = sim.favourites(5)
+            if (fav.isNotEmpty()) appendLine("Things you've discovered you love: " + fav.joinToString(", ") { it.first } + ".")
+            if (s.creaturesSeen.isNotEmpty()) appendLine("Creatures you've seen with your own eyes: " +
+                s.creaturesSeen.mapNotNull { id -> Lore.creatures.firstOrNull { it.id == id }?.name }.takeLast(8).joinToString(", ") + ".")
+            if (s.possessions.isNotEmpty()) appendLine("Things you've bought recently: " + s.possessions.takeLast(5).joinToString(", ") + ".")
+        }.trim()
+    }
+
+    private fun refreshLife() {
+        val zone = ZoneId.systemDefault()
+        val ui = LifeRepository.read { sim, s ->
+            val now = System.currentTimeMillis()
+            val z = Instant.ofEpochMilli(now).atZone(zone)
+            val day = z.toLocalDate()
+            LifeUi(
+                clock = "%s %02d:%02d".format(z.dayOfWeek.name.lowercase().replaceFirstChar { it.uppercase() }, z.hour, z.minute),
+                weather = sim.weather(now),
+                doing = sim.describeNow(now).replaceFirstChar { it.uppercase() },
+                progress = sim.progress(now),
+                thought = s.thought,
+                needs = Need.entries.map { it.label to (s.needs[it.ordinal] / 100.0).toFloat() },
+                feelings = sim.feelings(),
+                money = s.money,
+                payday = sim.nextPayday(now),
+                today = s.log.filter { Instant.ofEpochMilli(it.ts).atZone(zone).toLocalDate() == day }.reversed(),
+                visited = s.visited.size,
+                totalPlaces = WorldGen.places.size,
+                districts = Lore.districts.map { d ->
+                    Triple(d.name, s.visited.count { id -> WorldGen.byId[id]?.district == d.id }, WorldGen.places.count { it.district == d.id })
+                },
+                recentPlaces = s.visited.toList().takeLast(12).reversed().mapNotNull { id ->
+                    WorldGen.byId[id]?.let { "${it.name} · ${WorldGen.label(it.type)}, ${WorldGen.districtName(it.district)}" }
+                },
+                creatures = s.creaturesSeen.mapNotNull { id -> Lore.creatures.firstOrNull { it.id == id } },
+                reading = s.reading.reversed().take(30).map { it.second },
+                watched = s.watched.reversed().take(20).map { it.second },
+                facts = s.facts.reversed().take(40).map { it.text },
+                possessions = s.possessions.reversed(),
+                pantry = buildString {
+                    append("${s.pantry} home-cooked meals' worth of groceries")
+                    s.inventory.forEach { (id, n) -> append(" · ${n}× ${Lore.pantryItems.firstOrNull { it.id == id }?.name ?: id}") }
+                },
+                favourites = sim.favourites(6).map { it.first },
+                todayJoy = (s.todayReward * 10).toInt(),
+            )
+        }
+        _state.update { it.copy(life = ui) }
+    }
+
+    private fun startLifeLoop() {
+        lifeJob?.cancel()
+        lifeJob = viewModelScope.launch {
+            while (true) {
+                runCatching { lifeTick() }
+                delay(if (AppVisibility.visible) 20_000L else 60_000L)
+            }
+        }
+    }
+
+    private suspend fun lifeTick() {
+        val ctx = getApplication<Application>()
+        val chatting = genJob?.isActive == true
+        val live = AppVisibility.visible && prefs.lifeLlmChoices && engine.isLoaded && !chatting
+        val pending = withContext(Dispatchers.IO) { LifeRepository.tick(ctx, live, deliver = false) }
+        if (pending != null) {
+            val pick = runCatching { brain.chooseLifeAction(pending.context, pending.choices.map { it.act.label }) }.getOrNull()
+            withContext(Dispatchers.IO) {
+                if (pick != null) LifeRepository.choose(pending, pick.first, pick.second) else LifeRepository.autoChoose(pending)
+                LifeRepository.tick(ctx, live = false, deliver = false)
+            }
+        }
+        // messages she decided to send
+        val out = withContext(Dispatchers.IO) { LifeRepository.takeOutbox() }
+        if (out.isNotEmpty() && prefs.onboarded) {
+            val idea = out.last()
+            val text = if (AppVisibility.visible && engine.isLoaded && genJob?.isActive != true) {
+                runCatching { brain.writeLifeMessage(pending?.context ?: LifeRepository.chatContext(), idea) }.getOrNull() ?: idea
+            } else idea
+            db.addMessage("liarah", text)
+            if (AppVisibility.visible) toast("Liarah sent you a message 💌") else LifeRepository.notify(ctx, text)
+            refreshAll()
+        } else refreshLife()
+    }
+
+    fun setLifeMessages(v: Boolean) { prefs.lifeMessages = v; refreshAll() }
+    fun setLifeLlm(v: Boolean) { prefs.lifeLlmChoices = v; refreshAll() }
+    fun onAppVisible() { viewModelScope.launch { runCatching { lifeTick() } } }
 
     fun selectTab(i: Int) = _state.update { it.copy(tab = i) }
     fun consumeToast() = _state.update { it.copy(toast = null) }
@@ -291,6 +436,8 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
         val msg = text.trim()
         if (msg.isEmpty() || genJob?.isActive == true) return
         bgJob?.let { engine.preemptBackground() }
+        engine.preemptBackground()
+        LifeRepository.onUserChat()
         val before = prefs.affection
         genJob = viewModelScope.launch {
             _state.update {
@@ -393,6 +540,7 @@ class LiarahViewModel(app: Application) : AndroidViewModel(app) {
             engine.clear(LlamaEngine.SEQ_BACKGROUND)
             db.wipe()
             prefs.resetRelationship()
+            LifeRepository.reset()
             db.addMessage("liarah", Persona.firstGreeting(prefs.userName))
             if (prefs.userName.isNotBlank()) db.upsertNote("about", "Name is ${prefs.userName}", "name")
             brain.refreshSnapshot()

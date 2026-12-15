@@ -74,6 +74,20 @@ class Prefs(context: Context) {
         get() = sp.getInt("memSnapAt", -100)
         set(v) = sp.edit().putInt("memSnapAt", v).apply()
 
+    // ---- life simulation ----
+    var lifeMessages: Boolean
+        get() = sp.getBoolean("lifeMsgs", true)
+        set(v) = sp.edit().putBoolean("lifeMsgs", v).apply()
+
+    var lifeLlmChoices: Boolean
+        get() = sp.getBoolean("lifeLlm", true)
+        set(v) = sp.edit().putBoolean("lifeLlm", v).apply()
+
+    /** What she knows about her world (baked into the system prompt with the memory snapshot). */
+    var worldSnapshot: String
+        get() = sp.getString("worldSnap", "") ?: ""
+        set(v) = sp.edit().putString("worldSnap", v).apply()
+
     // ---- roleplay ----
     var scene: String
         get() = sp.getString("scene", "") ?: ""

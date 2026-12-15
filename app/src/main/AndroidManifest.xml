@@ -3,6 +3,8 @@
 
     <!-- Only used to download a model once. Chatting is 100% offline. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Liarah can text you when she's bored -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="true"

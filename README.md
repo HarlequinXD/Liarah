@@ -20,6 +20,22 @@ Liarah is kind at heart: soft-spoken and gentle, and bubbly when she's happy. Sh
 - **Roleplay scenes**: cozy café, starlit rooftop, flower garden, beach sunset, fantasy forest, rainy sleepover, or write your own.
 - **Feminine pastel UI** in Jetpack Compose. Liarah's procedurally drawn avatar blinks, sways while she talks, and changes expression with her mood. Typing is shown as little hearts, and floating `+3` hearts appear when her affection changes.
 
+## Her life (real-time simulation)
+
+Liarah has a life of her own that keeps going in real time, even while the app is closed.
+
+- **Her body and needs**: hunger, thirst, energy, bladder, hygiene, fun, social and comfort, all decaying in real time. She eats, drinks, sleeps, showers, takes baths and uses the bathroom.
+- **Her home**: a cosy flat at 14 Lilypad Lane in Willowmere, with a bedroom, bathroom, kitchen, living room and balcony. At home she can cook, snack, make tea, sit on the couch, watch TV and films, scroll Glimmergram, browse the Wyrdnet on her laptop, read, draw, sing, journal, water her plants and stargaze.
+- **Her job**: florist at Moonpetal Florals, Mon–Fri 9:00–17:00 with a lunch break. She's paid weekly on Friday at 17:00 and pays 280 lumes rent on the 1st.
+- **A whole fantasy city**: Lumenvale in the world of Aethoria. It has **12 districts and 1,056 places**, including cafés, restaurants, bakeries, shops, the Starfall Arcade Mall with 60 shops and a food court, parks, beaches, forest trails, museums, the observatory, the cinema, theatres, bathhouses and the Glimmerbrook Menagerie zoo. She walks or takes the sky-tram, and she can buy food, clothes, books and keepsakes.
+- **32 original fantasy creatures** with detailed descriptions, found at the zoo, the aquarium, the beach and on walks.
+- **Her own internet**: 30 websites (news, history, recipes, skyball, gossip, science, poetry and more) with generated articles. She learns facts from them, along with a history timeline of 20 events. TV channels and the cinema show generated shows and films.
+- **Choices and rewards**: a needs-based AI scores every option. While the app is open, her language model picks among the best options and records a thought. Each activity gives her a reward, and she learns what she loves (her favourite foods, places and hobbies emerge over time).
+- **She texts you**: when she's bored, lonely or excited, she may message you. A background job catches her life up every ~15 minutes and notifies you.
+- Ask her "what are you up to?" and she answers truthfully from her real current activity and her day.
+
+The simulation lives in `app/src/main/java/.../world` as pure Kotlin and can be run and tested on any JVM.
+
 ## Building
 
 GitHub Actions builds the APK on every push (see `.github/workflows/build.yml`). Download it from the **Actions** tab → latest run → `Liarah-apk` artifact.

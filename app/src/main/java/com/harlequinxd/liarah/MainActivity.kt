@@ -23,6 +23,8 @@ import com.harlequinxd.liarah.ui.BottomNav
 import com.harlequinxd.liarah.ui.ChatScreen
 import com.harlequinxd.liarah.ui.DreamyBackground
 import com.harlequinxd.liarah.ui.HeartScreen
+import com.harlequinxd.liarah.ui.LifeScreen
+import com.harlequinxd.liarah.life.AppVisibility
 import com.harlequinxd.liarah.ui.LiarahTheme
 import com.harlequinxd.liarah.ui.MemoryScreen
 import com.harlequinxd.liarah.ui.OnboardingScreen
@@ -30,6 +32,17 @@ import com.harlequinxd.liarah.ui.SettingsScreen
 
 class MainActivity : ComponentActivity() {
     private val vm: LiarahViewModel by viewModels()
+
+    override fun onStart() {
+        super.onStart()
+        AppVisibility.visible = true
+        vm.onAppVisible()
+    }
+
+    override fun onStop() {
+        AppVisibility.visible = false
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -52,6 +65,12 @@ fun LiarahApp(vm: LiarahViewModel) {
         if (uri != null) vm.importModel(uri)
     }
     val launchImport = { importer.launch(arrayOf("*/*")) }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(state.onboarded) {
+        if (state.onboarded && android.os.Build.VERSION.SDK_INT >= 33) {
+            notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     LaunchedEffect(state.toast) {
         state.toast?.let {
@@ -84,10 +103,11 @@ fun LiarahApp(vm: LiarahViewModel) {
                     onRegenerate = vm::regenerate,
                     onDelete = vm::deleteMessage,
                     onScene = vm::setScene,
-                    onOpenSettings = { vm.selectTab(3) },
+                    onOpenSettings = { vm.selectTab(4) },
                 )
-                1 -> HeartScreen(state)
-                2 -> MemoryScreen(
+                1 -> LifeScreen(state)
+                2 -> HeartScreen(state)
+                3 -> MemoryScreen(
                     state = state,
                     onAdd = vm::addNote,
                     onEdit = vm::editNote,
@@ -110,6 +130,8 @@ fun LiarahApp(vm: LiarahViewModel) {
                     onExtraPersona = vm::setExtraPersona,
                     onUserName = vm::setUserName,
                     onReset = vm::resetEverything,
+                    onLifeMessages = vm::setLifeMessages,
+                    onLifeLlm = vm::setLifeLlm,
                 )
             }
         }

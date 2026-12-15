@@ -26,6 +26,10 @@ class LiarahBrain(
     private val db: LiarahDb,
     private val prefs: Prefs,
     private val engine: LlamaEngine,
+    /** What she's doing in her simulated life right now (null if unavailable). */
+    private val lifeContext: () -> String? = { null },
+    /** Short summary of what she knows/loves in her world, for the system prompt. */
+    private val worldKnowledge: () -> String = { "" },
 ) {
     companion object {
         private const val THINK_OFF = "<think>\n\n</think>\n\n"
@@ -53,8 +57,10 @@ class LiarahBrain(
     }
 
     private fun hintFor(reaction: HeartReaction, stage: Stage, extra: String?): String = buildString {
-        append("(Private note for Liarah, never mention or repeat it: it's ").append(timeOfDay())
-        append("; you feel ").append(reaction.mood.promptHint)
+        append("(Private note for Liarah, never mention or repeat it: ")
+        val life = runCatching { lifeContext() }.getOrNull()
+        if (!life.isNullOrBlank()) append(life).append(" ") else append("it's ").append(timeOfDay()).append(". ")
+        append("Emotionally you feel ").append(reaction.mood.promptHint)
         append("; bond: ").append(stage.title)
         if (reaction.feeling.isNotBlank()) append("; ").append(reaction.feeling)
         if (!extra.isNullOrBlank()) append("; ").append(extra)
@@ -67,6 +73,7 @@ class LiarahBrain(
             notes.filter { it.category == cat }.take(if (cat == "about") 10 else 6).map { "- ${it.text}" }
         }.take(32)
         prefs.memorySnapshot = lines.joinToString("\n")
+        prefs.worldSnapshot = runCatching { worldKnowledge() }.getOrDefault("")
         prefs.snapshotAtMessage = prefs.userMessageCount
     }
 
@@ -78,6 +85,7 @@ class LiarahBrain(
         storySummary = prefs.storySummary,
         scene = prefs.scene,
         extraPersona = prefs.extraPersona,
+        worldSnapshot = prefs.worldSnapshot,
     )
 
     private fun turnsFor(messages: List<Message>, family: ModelFamily): List<ChatTurn> =
@@ -237,7 +245,7 @@ class LiarahBrain(
         (if (it.role == "user") prefs.userName.ifBlank { "User" } else "Liarah") + ": " + it.content.replace('\n', ' ')
     }
 
-    private suspend fun backgroundGenerate(system: String, user: String, maxTokens: Int): String? {
+    suspend fun backgroundGenerate(system: String, user: String, maxTokens: Int): String? {
         val family = engine.family
         var prompt = engine.format(listOf(ChatTurn("system", system), ChatTurn("user", user)), addAssistant = true)
         if (family == ModelFamily.QWEN) prompt += THINK_OFF
@@ -247,6 +255,36 @@ class LiarahBrain(
         }
         engine.clear(LlamaEngine.SEQ_BACKGROUND) // free the shared cache for chat
         return if (code < 0) null else cleanReply(out.toString())
+    }
+
+    /**
+     * Lets the language model choose what Liarah does next in her life.
+     * Returns (index, thought) or null if the model is busy or unsure.
+     */
+    suspend fun chooseLifeAction(context: String, options: List<String>): Pair<Int, String>? {
+        if (!engine.isLoaded || engine.busySeq >= 0) return null
+        val list = options.mapIndexed { i, o -> "${i + 1}. $o" }.joinToString("\n")
+        val out = backgroundGenerate(
+            "You are Liarah, a gentle, kind, sometimes bubbly young woman living your own life. You decide what to do next, following your heart, needs and mood.",
+            "$context\n\nWhat do you do next?\n$list\n\nAnswer with the number of your choice, then a short first-person thought (under 15 words), like: 2 - Ooh, I could really use some pearl tea~",
+            40,
+        ) ?: return null
+        val idx = Regex("\\d+").find(out)?.value?.toIntOrNull()?.minus(1) ?: return null
+        if (idx !in options.indices) return null
+        val thought = out.substringAfter(Regex("\\d+").find(out)!!.value).trimStart(' ', '.', '-', ':', ')').trim().lines().first().take(120)
+        return idx to thought
+    }
+
+    /** Has the model write the text she sends when she's bored or excited. */
+    suspend fun writeLifeMessage(context: String, idea: String): String? {
+        if (!engine.isLoaded || engine.busySeq >= 0) return null
+        val name = prefs.userName.ifBlank { "your friend" }
+        val out = backgroundGenerate(
+            "You are Liarah, a gentle, kind, sometimes bubbly young woman texting $name, who you care about (bond: ${stage().title}).",
+            "$context\n\nWrite one short, natural text message (1-2 sentences, maybe an emoji) to start a chat with $name about what you're doing. Idea: $idea\nOnly write the message.",
+            70,
+        )
+        return out?.trim()?.trim('"')?.takeIf { it.length in 4..400 }
     }
 
     /** Runs after a reply, when the user is reading. Returns true if memories changed. */

@@ -170,7 +170,7 @@ fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, height: Dp = 8.d
 
 // ---------------------------------------------------------------- drawn icons
 
-enum class NavIcon { CHAT, HEART, BOOK, GEAR }
+enum class NavIcon { CHAT, HOME, HEART, BOOK, GEAR }
 
 @Composable
 fun DrawnIcon(icon: NavIcon, color: Color, modifier: Modifier = Modifier) {
@@ -184,6 +184,17 @@ fun DrawnIcon(icon: NavIcon, color: Color, modifier: Modifier = Modifier) {
                 lineTo(w * .4f, h * .68f); lineTo(w * .17f, h * .86f); lineTo(w * .17f, h * .68f)
                 lineTo(w * .15f, h * .68f); close()
             }, color, style = s)
+            NavIcon.HOME -> {
+                drawPath(Path().apply {
+                    moveTo(w * .14f, h * .48f); lineTo(w * .5f, h * .16f); lineTo(w * .86f, h * .48f)
+                }, color, style = s)
+                drawPath(Path().apply {
+                    moveTo(w * .24f, h * .42f); lineTo(w * .24f, h * .84f); lineTo(w * .76f, h * .84f); lineTo(w * .76f, h * .42f)
+                }, color, style = s)
+                drawLine(color, Offset(w * .44f, h * .84f), Offset(w * .44f, h * .62f), s.width, StrokeCap.Round)
+                drawLine(color, Offset(w * .44f, h * .62f), Offset(w * .56f, h * .62f), s.width, StrokeCap.Round)
+                drawLine(color, Offset(w * .56f, h * .62f), Offset(w * .56f, h * .84f), s.width, StrokeCap.Round)
+            }
             NavIcon.HEART -> drawPath(heartPath(Size(w * .9f, h * .85f)).apply { translate(Offset(w * .05f, h * .08f)) }, color, style = s)
             NavIcon.BOOK -> {
                 drawRoundRect(color, Offset(w * .2f, h * .14f), Size(w * .6f, h * .72f), androidx.compose.ui.geometry.CornerRadius(4f), style = s)
@@ -209,7 +220,7 @@ fun DrawnIcon(icon: NavIcon, color: Color, modifier: Modifier = Modifier) {
 
 @Composable
 fun BottomNav(current: Int, onSelect: (Int) -> Unit) {
-    val items = listOf("Chat" to NavIcon.CHAT, "Her Heart" to NavIcon.HEART, "Memories" to NavIcon.BOOK, "Settings" to NavIcon.GEAR)
+    val items = listOf("Chat" to NavIcon.CHAT, "Her Life" to NavIcon.HOME, "Heart" to NavIcon.HEART, "Memories" to NavIcon.BOOK, "Settings" to NavIcon.GEAR)
     Row(
         Modifier
             .fillMaxWidth()
@@ -226,7 +237,7 @@ fun BottomNav(current: Int, onSelect: (Int) -> Unit) {
                     .clip(RoundedCornerShape(16.dp))
                     .clickable(role = Role.Tab) { onSelect(i) }
                     .semantics { contentDescription = label }
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 DrawnIcon(icon, color)
