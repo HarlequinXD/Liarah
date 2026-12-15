@@ -1,0 +1,302 @@
+package com.harlequinxd.liarah.brain
+
+import com.harlequinxd.liarah.data.LiarahDb
+import com.harlequinxd.liarah.data.Message
+import com.harlequinxd.liarah.data.Prefs
+import com.harlequinxd.liarah.engine.ChatTurn
+import com.harlequinxd.liarah.engine.LlamaEngine
+import com.harlequinxd.liarah.engine.ModelFamily
+import com.harlequinxd.liarah.engine.SamplingParams
+import java.util.Calendar
+
+data class ReplyResult(
+    val userMessage: Message,
+    val reply: Message?,
+    val reaction: HeartReaction,
+    val oldStage: Stage,
+    val newStage: Stage,
+    val error: String? = null,
+)
+
+/**
+ * Everything Liarah "is": builds prompts from persona + memories + relationship state,
+ * talks to the model, cleans her replies, updates affection and keeps her notebook.
+ */
+class LiarahBrain(
+    private val db: LiarahDb,
+    private val prefs: Prefs,
+    private val engine: LlamaEngine,
+) {
+    companion object {
+        private const val THINK_OFF = "<think>\n\n</think>\n\n"
+        private const val SUMMARY_TRIGGER = 36
+        private const val SUMMARY_BATCH = 16
+        private const val NOTES_EVERY = 4
+        private const val SNAPSHOT_EVERY = 16
+    }
+
+    /** First message id still inside the model's window (older ones live on in the story summary). */
+    private var windowStartId: Long = 0
+
+    fun stage(): Stage = Stage.forAffection(prefs.affection, prefs.romanceEnabled, prefs.confessed)
+
+    private val userName get() = prefs.userName.ifBlank { "you" }
+
+    // ------------------------------------------------------------------ prompt
+
+    private fun timeOfDay(): String = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
+        in 5..11 -> "morning"
+        in 12..16 -> "afternoon"
+        in 17..20 -> "evening"
+        in 21..23 -> "late at night"
+        else -> "the middle of the night"
+    }
+
+    private fun hintFor(reaction: HeartReaction, stage: Stage, extra: String?): String = buildString {
+        append("(Private note for Liarah, never mention or repeat it: it's ").append(timeOfDay())
+        append("; you feel ").append(reaction.mood.promptHint)
+        append("; bond: ").append(stage.title)
+        if (reaction.feeling.isNotBlank()) append("; ").append(reaction.feeling)
+        if (!extra.isNullOrBlank()) append("; ").append(extra)
+        append(".)")
+    }
+
+    fun refreshSnapshot() {
+        val notes = db.notes()
+        val lines = NoteTaker.categoryOrder.flatMap { cat ->
+            notes.filter { it.category == cat }.take(if (cat == "about") 10 else 6).map { "- ${it.text}" }
+        }.take(32)
+        prefs.memorySnapshot = lines.joinToString("\n")
+        prefs.snapshotAtMessage = prefs.userMessageCount
+    }
+
+    private fun systemPrompt(stage: Stage) = Persona.systemPrompt(
+        userName = prefs.userName,
+        stage = stage,
+        romanceEnabled = prefs.romanceEnabled,
+        memorySnapshot = prefs.memorySnapshot,
+        storySummary = prefs.storySummary,
+        scene = prefs.scene,
+        extraPersona = prefs.extraPersona,
+    )
+
+    private fun turnsFor(messages: List<Message>, family: ModelFamily): List<ChatTurn> =
+        messages.filter { it.role != "event" && !it.summarized && it.id >= windowStartId }.map { m ->
+            if (m.role == "user") {
+                ChatTurn("user", if (m.hint.isNullOrBlank()) m.content else m.content + "\n\n" + m.hint)
+            } else {
+                ChatTurn("assistant", if (family == ModelFamily.QWEN) THINK_OFF + m.content else m.content)
+            }
+        }
+
+    private suspend fun buildPrompt(stage: Stage, maxTokens: Int): String {
+        val family = engine.family
+        val budget = (engine.contextSize.takeIf { it > 0 } ?: prefs.contextSize) - maxTokens - 96
+        val all = db.messages()
+        val sys = ChatTurn("system", systemPrompt(stage))
+
+        suspend fun render(): String {
+            val p = engine.format(listOf(sys) + turnsFor(all, family), addAssistant = true)
+            return if (family == ModelFamily.QWEN) p + THINK_OFF else p
+        }
+
+        var prompt = render()
+        if (engine.countTokens(prompt) <= budget) return prompt
+
+        // Over budget: slide the window forward in one big step (to ~65%) so the
+        // cached prefix stays valid for many turns instead of shifting every message.
+        val live = all.filter { it.role != "event" && !it.summarized && it.id >= windowStartId }
+        var idx = 0
+        while (idx < live.size - 2) {
+            idx += 2
+            windowStartId = live[idx].id
+            prompt = render()
+            if (engine.countTokens(prompt) <= budget * 65 / 100) break
+        }
+        return prompt
+    }
+
+    // ------------------------------------------------------------------ replies
+
+    private val stopMarkers: List<String>
+        get() = listOf("\n$userName:", "\nUser:", "\nuser:", "\nYou:", "<|im_end|>", "<|eot_id|>", "<|im_start|>", "<end_of_turn>", "(Private note")
+
+    fun cleanReply(raw: String): String {
+        var s = raw
+        s = s.replace(Regex("(?s)<think>.*?</think>"), "")
+        if (s.contains("<think>")) s = s.substringBefore("<think>")
+        for (m in stopMarkers) if (s.contains(m)) s = s.substringBefore(m)
+        s = s.replace(Regex("<\\|[^|>]{1,30}\\|>"), "")
+        s = s.trim().removePrefix("Liarah:").removePrefix("**Liarah:**").trim()
+        s = s.replace(Regex("\n{3,}"), "\n\n")
+        return s.trim()
+    }
+
+    private fun shouldStop(raw: String): Boolean = stopMarkers.any { raw.contains(it) }
+
+    /**
+     * Handles one user message end to end. [onStream] receives her cleaned reply as it grows.
+     */
+    suspend fun reply(userText: String, onStream: (String) -> Unit): ReplyResult {
+        val oldStage = stage()
+        prefs.userMessageCount = prefs.userMessageCount + 1
+
+        // 1) heart reaction (deterministic)
+        val reaction = Affection.react(
+            userText, prefs.affection, oldStage, prefs.romanceEnabled, prefs.confessed,
+            prefs.dailyGain, prefs.discoveredLikes, prefs.discoveredDislikes,
+        )
+        if (reaction.delta > 0) prefs.dailyGain = prefs.dailyGain + reaction.delta
+        prefs.affection = prefs.affection + reaction.delta
+        prefs.mood = reaction.mood.name
+        if (reaction.newlyFoundLikes.isNotEmpty()) {
+            prefs.discoveredLikes = prefs.discoveredLikes + reaction.newlyFoundLikes.map { it.id }
+            reaction.newlyFoundLikes.forEach { db.addMoment("Discovered something she loves", it.label) }
+        }
+        if (reaction.newlyFoundDislikes.isNotEmpty()) {
+            prefs.discoveredDislikes = prefs.discoveredDislikes + reaction.newlyFoundDislikes.map { it.id }
+        }
+        if (reaction.confession == Confession.ACCEPTED) {
+            prefs.confessed = true
+            prefs.affection = maxOf(prefs.affection, Stage.SWEETHEART.threshold)
+            db.addMoment("You became sweethearts", "You confessed, and Liarah said yes.")
+        }
+        val newStage = stage()
+        if (newStage != oldStage) {
+            prefs.stageIndex = newStage.ordinal
+            db.addMoment(
+                if (newStage.ordinal > oldStage.ordinal) "Became ${newStage.title.lowercase()}s" else "Grew a little distant",
+                "Liarah now sees you as: ${newStage.title}",
+            )
+            refreshSnapshot() // stage lives in the system prompt
+        }
+
+        // 2) instant notes
+        NoteTaker.extract(userText).forEach { n ->
+            db.upsertNote(n.category, n.text, n.key)
+            if (n.key == "name" && prefs.userName.isBlank()) prefs.userName = n.text.removePrefix("Name is ")
+        }
+
+        // 3) store the user turn with its private hint (so future prompts are byte-identical)
+        val welcomeBack = (System.currentTimeMillis() - prefs.lastSeen).let { gap ->
+            if (prefs.lastSeen > 0 && gap > 8 * 3_600_000L) "they just came back after ${gap / 3_600_000L} hours away; you missed them" else null
+        }
+        val hint = hintFor(reaction, newStage, welcomeBack)
+        val userMsg = db.addMessage("user", userText.trim(), hint)
+        prefs.lastSeen = System.currentTimeMillis()
+
+        if (!engine.isLoaded) {
+            return ReplyResult(userMsg, null, reaction, oldStage, newStage, "Liarah's mind isn't loaded yet.")
+        }
+
+        // 4) generate
+        engine.preemptBackground()
+        val params = SamplingParams.forModel(engine.family, prefs.temperature, prefs.maxReplyTokens)
+        val raw = StringBuilder()
+        var code = generateOnce(newStage, params, raw, onStream)
+        if (code == -3) { // prompt too long: shrink window hard and retry
+            windowStartId = db.messages().filter { it.role != "event" }.takeLast(6).firstOrNull()?.id ?: windowStartId
+            raw.clear()
+            code = generateOnce(newStage, params, raw, onStream)
+        }
+        if (code < 0) {
+            return ReplyResult(userMsg, null, reaction, oldStage, newStage, "She lost her train of thought (error $code). Try again?")
+        }
+        val text = cleanReply(raw.toString()).ifBlank { "*smiles softly at you* …" }
+        val replyMsg = db.addMessage("liarah", text)
+        return ReplyResult(userMsg, replyMsg, reaction, oldStage, newStage)
+    }
+
+    /** Re-generates Liarah's last reply. */
+    suspend fun regenerate(onStream: (String) -> Unit): Message? {
+        val msgs = db.messages()
+        val last = msgs.lastOrNull() ?: return null
+        if (last.role != "liarah") return null
+        db.deleteMessage(last.id)
+        val params = SamplingParams.forModel(engine.family, prefs.temperature, prefs.maxReplyTokens)
+        val raw = StringBuilder()
+        val code = generateOnce(stage(), params, raw, onStream)
+        if (code < 0) return null
+        val text = cleanReply(raw.toString()).ifBlank { "*tilts her head* Hmm…" }
+        return db.addMessage("liarah", text)
+    }
+
+    private suspend fun generateOnce(stage: Stage, params: SamplingParams, raw: StringBuilder, onStream: (String) -> Unit): Int {
+        val prompt = buildPrompt(stage, params.maxTokens)
+        return engine.generate(LlamaEngine.SEQ_CHAT, prompt, params) { piece ->
+            raw.append(piece)
+            val s = raw.toString()
+            onStream(cleanReply(s))
+            !shouldStop(s)
+        }
+    }
+
+    // ------------------------------------------------------------------ background thinking
+
+    private fun transcript(messages: List<Message>): String = messages.filter { it.role != "event" }.joinToString("\n") {
+        (if (it.role == "user") prefs.userName.ifBlank { "User" } else "Liarah") + ": " + it.content.replace('\n', ' ')
+    }
+
+    private suspend fun backgroundGenerate(system: String, user: String, maxTokens: Int): String? {
+        val family = engine.family
+        var prompt = engine.format(listOf(ChatTurn("system", system), ChatTurn("user", user)), addAssistant = true)
+        if (family == ModelFamily.QWEN) prompt += THINK_OFF
+        val out = StringBuilder()
+        val code = engine.generate(LlamaEngine.SEQ_BACKGROUND, prompt, SamplingParams.background(maxTokens)) { piece ->
+            out.append(piece); true
+        }
+        engine.clear(LlamaEngine.SEQ_BACKGROUND) // free the shared cache for chat
+        return if (code < 0) null else cleanReply(out.toString())
+    }
+
+    /** Runs after a reply, when the user is reading. Returns true if memories changed. */
+    suspend fun thinkInBackground(): Boolean {
+        if (!engine.isLoaded) return false
+        var changed = false
+        var summarized = false
+        val msgs = db.messages()
+        val name = prefs.userName.ifBlank { "the user" }
+
+        // a) smart note-taking
+        if (prefs.llmNotes && prefs.userMessageCount % NOTES_EVERY == 0) {
+            val recent = msgs.filter { it.role != "event" }.takeLast(8)
+            val known = db.notes().take(30).joinToString("\n") { "- ${it.text}" }.ifBlank { "(nothing yet)" }
+            val out = backgroundGenerate(
+                "You are a careful note-taker. You only record facts that were clearly stated.",
+                "Conversation between $name and Liarah:\n${transcript(recent)}\n\n" +
+                    "Already known about $name:\n$known\n\n" +
+                    "List up to 4 NEW long-term facts about $name (their life, likes, people, plans, feelings) that $name stated and that are not already known. " +
+                    "One per line, each starting with \"- \", short and in third person. If there is nothing new, write NONE.",
+                120,
+            )
+            out?.let { NoteTaker.parseModelNotes(it) }?.forEach { if (db.upsertNote(it.category, it.text, null)) changed = true }
+        }
+
+        // b) story summary for long-term memory
+        val live = msgs.filter { it.role != "event" && !it.summarized }
+        if (live.size > SUMMARY_TRIGGER) {
+            val batch = live.take(SUMMARY_BATCH)
+            val previous = prefs.storySummary.ifBlank { "(this is the beginning of our story)" }
+            val out = backgroundGenerate(
+                "You are Liarah, writing in your private diary about your time with $name.",
+                "My story so far:\n$previous\n\nWhat happened next:\n${transcript(batch)}\n\n" +
+                    "Rewrite my story so far to include what happened next. Write in first person as Liarah (\"I\", \"we\", \"$name\"), " +
+                    "warm and concise, under 130 words, keeping the most important moments, feelings and details. Output only the story.",
+                220,
+            )
+            if (!out.isNullOrBlank() && out.length > 40) {
+                prefs.storySummary = out.take(1200)
+                db.markSummarized(batch.map { it.id })
+                changed = true
+                summarized = true
+            }
+        }
+
+        // The memory snapshot lives in the system prompt; refreshing it means re-reading the whole
+        // conversation once, so only do it alongside a summary or every SNAPSHOT_EVERY messages.
+        if (summarized || prefs.userMessageCount - prefs.snapshotAtMessage >= SNAPSHOT_EVERY) {
+            refreshSnapshot()
+        }
+        return changed
+    }
+}

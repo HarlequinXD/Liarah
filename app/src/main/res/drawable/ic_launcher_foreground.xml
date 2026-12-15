@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Liarah's face: lavender hair, closed happy eyes, blush, and a pink heart clip -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#B9A3E8" android:pathData="M30,70 C27,42 40,30 54,30 C68,30 81,42 78,70 C77,80 72,86 70,88 L38,88 C36,86 31,80 30,70 Z" />
+    <path android:fillColor="#FFE9E1" android:pathData="M54,44 a17,20 0 1,1 -0.1,0 Z" />
+    <path android:fillColor="#A58BDE" android:pathData="M36,58 C39,44 51,39 61,41 C69,43 72,50 71,57 C64,50 51,48 36,58 Z" />
+    <path android:strokeColor="#4A2B4A" android:strokeWidth="2.4" android:strokeLineCap="round" android:pathData="M44,65 q4,-4 8,0 M56,65 q4,-4 8,0" />
+    <path android:fillColor="#F7A8C4" android:pathData="M41,70 a4,2.6 0 1,0 8,0 a4,2.6 0 1,0 -8,0 Z M59,70 a4,2.6 0 1,0 8,0 a4,2.6 0 1,0 -8,0 Z" />
+    <path android:strokeColor="#C2457A" android:strokeWidth="2.4" android:strokeLineCap="round" android:pathData="M50,74 q4,4 8,0" />
+    <path android:fillColor="#F48FB1" android:pathData="M72,38 C70,36 67,36.5 67,39.5 C67,42 70,44 72,46 C74,44 77,42 77,39.5 C77,36.5 74,36 72,38 Z" />
+</vector>
