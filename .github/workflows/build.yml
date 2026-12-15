@@ -39,6 +39,11 @@ jobs:
           set -o pipefail
           gradle :app:assembleRelease --console=plain 2>&1 | tee build.log
 
+      - name: List native libraries in APK
+        run: |
+          libs=$(unzip -l app/build/outputs/apk/release/*.apk | grep "lib/" | awk '{print $1, $4}' | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::notice title=Native libs::${libs}"
+
       - name: Report build errors
         if: failure()
         run: |
